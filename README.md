@@ -2,6 +2,8 @@
 
 Compare two images using ComfyUI.
 
+The comparison preview and slider work with both the legacy interface and Nodes 2.0.
+
 ## Install ComfyUI Image Compare
 
 Install the custom node **ComfyUI Image Compare** using the manager,

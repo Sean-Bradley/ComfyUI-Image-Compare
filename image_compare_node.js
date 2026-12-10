@@ -4,26 +4,85 @@ app.registerExtension({
     name: "SBCODE.ImageCompareNode",
 
     async beforeRegisterNodeDef(nodeType, nodeData) {
-        if (nodeData.name !== "ImageCompareNode") return;
+        if (nodeData.name !== "ImageCompareNode" && nodeType.comfyClass !== "ImageCompareNode") return;
 
-        // Helper for aspect-correct "contain" fit inside a box
         function fitContain(srcW, srcH, maxW, maxH) {
             if (!srcW || !srcH || !maxW || !maxH) {
                 return { x: 0, y: 0, w: 0, h: 0 };
             }
-            const s = Math.min(maxW / srcW, maxH / srcH);
-            const w = Math.max(1, Math.floor(srcW * s));
-            const h = Math.max(1, Math.floor(srcH * s));
-            const x = Math.floor((maxW - w) / 2);
-            const y = Math.floor((maxH - h) / 2);
-            return { x, y, w, h };
+            const scale = Math.min(maxW / srcW, maxH / srcH);
+            const w = Math.max(1, Math.floor(srcW * scale));
+            const h = Math.max(1, Math.floor(srcH * scale));
+            return {
+                x: Math.floor((maxW - w) / 2),
+                y: Math.floor((maxH - h) / 2),
+                w,
+                h,
+            };
+        }
+
+        function drawComparison(ctx, node, drawX, drawY, drawW, drawH) {
+            ctx.save();
+            ctx.fillStyle = "#111";
+            ctx.fillRect(drawX, drawY, drawW, drawH);
+
+            const hasImageA = node.imgA?.complete && node.imgA.naturalWidth > 0;
+            const hasImageB = node.imgB?.complete && node.imgB.naturalWidth > 0;
+            const rectA = hasImageA
+                ? fitContain(node.imgA.width, node.imgA.height, drawW, drawH)
+                : { x: 0, y: 0, w: drawW, h: drawH };
+            const rectB = hasImageB
+                ? fitContain(node.imgB.width, node.imgB.height, drawW, drawH)
+                : { x: 0, y: 0, w: drawW, h: drawH };
+
+            if (hasImageB) {
+                ctx.drawImage(node.imgB, drawX + rectB.x, drawY + rectB.y, rectB.w, rectB.h);
+            }
+
+            if (hasImageA) {
+                const splitX = drawX + Math.floor(drawW * node.sliderPos);
+                ctx.save();
+                ctx.beginPath();
+                ctx.rect(drawX, drawY, splitX - drawX, drawH);
+                ctx.clip();
+                ctx.drawImage(node.imgA, drawX + rectA.x, drawY + rectA.y, rectA.w, rectA.h);
+                ctx.restore();
+
+                ctx.strokeStyle = "#00e0ff";
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                ctx.moveTo(splitX, drawY);
+                ctx.lineTo(splitX, drawY + drawH);
+                ctx.stroke();
+
+                if (node.hovered || node.dragging) {
+                    ctx.fillStyle = "#00e0ff";
+                    ctx.beginPath();
+                    ctx.arc(splitX, drawY + drawH / 2, 5, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+            }
+
+            ctx.fillStyle = "white";
+            ctx.font = "bold 14px sans-serif";
+            ctx.shadowColor = "black";
+            ctx.shadowOffsetX = 2;
+            ctx.shadowOffsetY = 2;
+            ctx.fillText("A", drawX + 8, drawY + 20);
+            ctx.fillText("B", drawX + drawW - 20, drawY + 20);
+
+            if (hasImageA && hasImageB) {
+                ctx.font = "normal 10px sans-serif";
+                ctx.fillText(`${node.imgA.width}x${node.imgA.height}`, drawX + 8, drawY + 34);
+                ctx.textAlign = "right";
+                ctx.fillText(`${node.imgB.width}x${node.imgB.height}`, drawX + drawW - 10, drawY + 34);
+            }
+            ctx.restore();
         }
 
         const origOnNodeCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function () {
             if (origOnNodeCreated) origOnNodeCreated.apply(this, arguments);
-
-            console.log("[SBCODE.ImageCompareNode] Node created:", this.title);
 
             if (!this.size || this.size[0] < 100 || this.size[1] < 100) {
                 this.size = [532, 582];
@@ -33,150 +92,147 @@ app.registerExtension({
             this.dragging = false;
             this.hovered = false;
 
-            // Common geometry used across mouse + draw
             const getDrawGeom = () => {
                 const margin = 10;
-                const topOffset = 40; // leave space for title/widgets
-                const drawX = margin;
-                const drawY = margin + topOffset;
-                const drawW = this.size[0] - margin * 2;
-                const drawH = (this.size[1] - margin * 2) - topOffset;
-                return { drawX, drawY, drawW, drawH };
+                const topOffset = 40;
+                return {
+                    drawX: margin,
+                    drawY: margin + topOffset,
+                    drawW: this.size[0] - margin * 2,
+                    drawH: this.size[1] - margin * 2 - topOffset,
+                };
             };
+
+            const drawDomPreview = () => {
+                const canvas = this.compareCanvas;
+                if (!canvas) return;
+                const width = canvas.clientWidth;
+                const height = canvas.clientHeight;
+                if (!width || !height) return;
+
+                const pixelRatio = window.devicePixelRatio || 1;
+                const pixelWidth = Math.round(width * pixelRatio);
+                const pixelHeight = Math.round(height * pixelRatio);
+                if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+                    canvas.width = pixelWidth;
+                    canvas.height = pixelHeight;
+                }
+
+                const ctx = canvas.getContext("2d");
+                if (!ctx) return;
+                ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+                drawComparison(ctx, this, 0, 0, width, height);
+            };
+
+            const updateDomSlider = (event) => {
+                const bounds = this.compareCanvas.getBoundingClientRect();
+                if (!bounds.width) return;
+                this.sliderPos = Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width));
+                drawDomPreview();
+                this.setDirtyCanvas?.(true, true);
+            };
+
+            if (typeof this.addDOMWidget === "function") {
+                const resizeHandleClearance = 16;
+                const container = document.createElement("div");
+                container.style.position = "relative";
+                container.style.display = "block";
+                container.style.width = "100%";
+                container.style.height = "100%";
+                container.style.minWidth = "0";
+                container.style.minHeight = "0";
+                container.style.overflow = "hidden";
+
+                const canvas = document.createElement("canvas");
+                canvas.className = "image-compare-preview";
+                canvas.style.position = "absolute";
+                canvas.style.inset = "0";
+                canvas.style.width = "100%";
+                canvas.style.height = "100%";
+                canvas.style.touchAction = "none";
+                container.appendChild(canvas);
+                this.compareCanvas = canvas;
+                this.addDOMWidget("Image Compare", "compare", container, {
+                    getHeight: () => 460,
+                    getMinHeight: () => 160,
+                    hideOnZoom: false,
+                    margin: resizeHandleClearance,
+                    vueNodeRenderer: "dom",
+                });
+
+                canvas.addEventListener("pointerdown", (event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    this.dragging = true;
+                    canvas.setPointerCapture(event.pointerId);
+                    updateDomSlider(event);
+                });
+                canvas.addEventListener("pointermove", (event) => {
+                    const bounds = canvas.getBoundingClientRect();
+                    const splitX = bounds.left + bounds.width * this.sliderPos;
+                    const handleY = bounds.top + bounds.height / 2;
+                    this.hovered = Math.hypot(event.clientX - splitX, event.clientY - handleY) < 15;
+                    if (this.dragging) updateDomSlider(event);
+                    else drawDomPreview();
+                });
+                const finishDrag = (event) => {
+                    this.dragging = false;
+                    if (canvas.hasPointerCapture(event.pointerId)) {
+                        canvas.releasePointerCapture(event.pointerId);
+                    }
+                    drawDomPreview();
+                };
+                canvas.addEventListener("pointerup", finishDrag);
+                canvas.addEventListener("pointercancel", finishDrag);
+                canvas.addEventListener("pointerleave", () => {
+                    if (!this.dragging) {
+                        this.hovered = false;
+                        drawDomPreview();
+                    }
+                });
+
+                if (typeof ResizeObserver !== "undefined") {
+                    this.compareResizeObserver = new ResizeObserver(drawDomPreview);
+                    this.compareResizeObserver.observe(canvas);
+                }
+
+                const origOnRemoved = this.onRemoved;
+                this.onRemoved = function () {
+                    this.compareResizeObserver?.disconnect();
+                    if (origOnRemoved) origOnRemoved.apply(this, arguments);
+                };
+            }
 
             this.onMouseDown = function (_, pos) {
                 const { drawX, drawY, drawW, drawH } = getDrawGeom();
-
                 const x = pos[0] - drawX;
                 const y = pos[1] - drawY;
-
-                // Only react if inside draw area
                 if (x < 0 || x > drawW || y < 0 || y > drawH) return false;
-
-                const splitX = drawX + Math.floor(drawW * this.sliderPos);
-                const handleY = drawY + Math.floor(drawH / 2);
-                const dist = Math.hypot(pos[0] - splitX, pos[1] - handleY);
-
-                // Grab handle if close; otherwise jump slider to clicked x
-                if (dist < 15) {
-                    this.dragging = true;
-                    return true;
-                }
 
                 this.dragging = true;
                 this.sliderPos = Math.max(0, Math.min(1, x / drawW));
+                this.setDirtyCanvas?.(true, true);
                 return true;
             };
 
-            this.onMouseMove = function (e, pos) {
+            this.onMouseMove = function (event, pos) {
                 const { drawX, drawY, drawW, drawH } = getDrawGeom();
-
                 const splitX = drawX + Math.floor(drawW * this.sliderPos);
                 const handleY = drawY + Math.floor(drawH / 2);
-                const dist = Math.hypot(pos[0] - splitX, pos[1] - handleY);
-                this.hovered = dist < 15;
+                this.hovered = Math.hypot(pos[0] - splitX, pos[1] - handleY) < 15;
 
-                // Check if mouse button is no longer pressed (detect mouse up from event)
-                if (this.dragging && e && e.buttons !== undefined && e.buttons === 0) {
-                    this.dragging = false;
-                }
-
+                if (this.dragging && event?.buttons === 0) this.dragging = false;
                 if (this.dragging) {
-                    let x = pos[0] - drawX;
-                    x = Math.max(0, Math.min(drawW, x));
-                    const newSliderPos = x / drawW;
-
-                    // Only update canvas if slider position actually changed
-                    if (Math.abs(newSliderPos - this.sliderPos) > 0.001) {
-                        this.sliderPos = newSliderPos;
-                    }
+                    const x = Math.max(0, Math.min(drawW, pos[0] - drawX));
+                    this.sliderPos = x / drawW;
                 }
+                this.setDirtyCanvas?.(true, true);
             };
 
             this.onDrawForeground = function (ctx) {
-                ctx.save();
-
+                if (this.compareCanvas) return;
                 const { drawX, drawY, drawW, drawH } = getDrawGeom();
-
-                // Background for preview area
-                ctx.fillStyle = "#111";
-                ctx.fillRect(drawX, drawY, drawW, drawH);
-
-                // Calculate aspect-correct positioning for images
-                let rectA = { x: 0, y: 0, w: drawW, h: drawH };
-                let rectB = { x: 0, y: 0, w: drawW, h: drawH };
-
-                if (this.imgA?.width && this.imgA?.height) {
-                    rectA = fitContain(this.imgA.width, this.imgA.height, drawW, drawH);
-                }
-                if (this.imgB?.width && this.imgB?.height) {
-                    rectB = fitContain(this.imgB.width, this.imgB.height, drawW, drawH);
-                }
-
-                // Draw B as the base (aspect-correct, centered)
-                if (this.imgB) {
-                    ctx.drawImage(
-                        this.imgB,
-                        drawX + rectB.x,
-                        drawY + rectB.y,
-                        rectB.w,
-                        rectB.h
-                    );
-                }
-
-                // Draw A clipped by the slider (left part, aspect-correct, centered)
-                if (this.imgA) {
-                    const splitX = drawX + Math.floor(drawW * this.sliderPos);
-
-                    ctx.save();
-                    // Clip the left portion of the whole draw area
-                    ctx.beginPath();
-                    ctx.rect(drawX, drawY, splitX - drawX, drawH);
-                    ctx.clip();
-
-                    ctx.drawImage(
-                        this.imgA,
-                        drawX + rectA.x,
-                        drawY + rectA.y,
-                        rectA.w,
-                        rectA.h
-                    );
-                    ctx.restore();
-
-                    // Slider line
-                    ctx.strokeStyle = "#00e0ff";
-                    ctx.lineWidth = 2;
-                    ctx.beginPath();
-                    ctx.moveTo(splitX, drawY);
-                    ctx.lineTo(splitX, drawY + drawH);
-                    ctx.stroke();
-
-                    // Optional handle highlight when hovered/dragging
-                    if (this.hovered || this.dragging) {
-                        ctx.fillStyle = "#00e0ff";
-                        ctx.beginPath();
-                        ctx.arc(splitX, drawY + drawH / 2, 5, 0, Math.PI * 2);
-                        ctx.fill();
-                    }
-                }
-
-                // Labels
-                ctx.fillStyle = "white";
-                ctx.font = "bold 14px sans-serif";
-                ctx.shadowColor = "black";
-                ctx.shadowOffsetX = 2;
-                ctx.shadowOffsetY = 2;
-                ctx.fillText("A", drawX + 8, drawY + 20);
-                ctx.fillText("B", drawX + drawW - 20, drawY + 20);
-                //draw dimensions
-                ctx.font = "normal 10px sans-serif";
-                if (this.imgA && this.imgB) {
-                    ctx.fillText(this.imgA.width + "x" + this.imgA.height, drawX + 8, drawY + 34);
-                    ctx.textAlign = "right";
-                    ctx.fillText(this.imgB.width + "x" + this.imgB.height, drawX + drawW - 10, drawY + 34);
-                }
-
-                ctx.restore();
+                drawComparison(ctx, this, drawX, drawY, drawW, drawH);
             };
 
             const origOnExecuted = this.onExecuted;
@@ -184,28 +240,24 @@ app.registerExtension({
                 if (origOnExecuted) origOnExecuted.apply(this, arguments);
 
                 if (output?.b64_a && output?.b64_b) {
-                    // Clean up old images
-                    if (this.imgA) {
-                        this.imgA.src = "";
-                    }
-                    if (this.imgB) {
-                        this.imgB.src = "";
-                    }
+                    if (this.imgA) this.imgA.src = "";
+                    if (this.imgB) this.imgB.src = "";
 
                     this.imgA = new Image();
                     this.imgB = new Image();
-
-                    // Handle errors gracefully
                     this.imgA.onerror = () => console.warn("[SBCODE.ImageCompareNode] Failed to load image A");
                     this.imgB.onerror = () => console.warn("[SBCODE.ImageCompareNode] Failed to load image B");
+                    const redraw = () => {
+                        drawDomPreview();
+                        this.setDirtyCanvas?.(true, true);
+                    };
+                    this.imgA.onload = redraw;
+                    this.imgB.onload = redraw;
 
-                    // Set sources after attaching handlers
-                    // Handle both chunked arrays and plain strings
-                    const imgA_data = Array.isArray(output.b64_a) ? output.b64_a.join("") : output.b64_a;
-                    const imgB_data = Array.isArray(output.b64_b) ? output.b64_b.join("") : output.b64_b;
-
-                    this.imgA.src = "data:image/png;base64," + imgA_data;
-                    this.imgB.src = "data:image/png;base64," + imgB_data;
+                    const imageA = Array.isArray(output.b64_a) ? output.b64_a.join("") : output.b64_a;
+                    const imageB = Array.isArray(output.b64_b) ? output.b64_b.join("") : output.b64_b;
+                    this.imgA.src = `data:image/png;base64,${imageA}`;
+                    this.imgB.src = `data:image/png;base64,${imageB}`;
                 } else {
                     console.warn("[SBCODE.ImageCompareNode] Missing image base64 data.");
                 }
